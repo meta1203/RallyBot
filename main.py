@@ -163,7 +163,7 @@ async def adopt_scheduled_events():
 
 @client.event
 async def on_member_join(member: discord.Member):
-	# new-user onboarding: welcome in #intro + rules-acceptance flow
+	# new-user onboarding: welcome in #new + rules-acceptance flow
 	try:
 		await onboarding.on_member_join(member)
 	except Exception as e:
@@ -238,7 +238,7 @@ async def on_ready():
 	selfroles.setup(tree, shared.guild)
 	await tree.sync(guild=shared.guild)
 
-	# set up the onboarding flow: persistent rules button + #intro permission lock
+	# set up the onboarding flow: persistent rules button + #intro/#new permission locks
 	onboarding.setup(client, shared.guild)
 	await onboarding.startup_checks(client, shared.guild)
 

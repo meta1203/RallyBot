@@ -24,6 +24,7 @@ import discord.client
 discord.client.Client.run = lambda self, *a, **k: print("(stubbed run)")
 
 import onboarding
+from shared import shared
 
 # ---- fake ddb stores (stubbed before any model call; nothing hits AWS) ----
 intro_store: dict[int, dict] = {}
@@ -116,11 +117,12 @@ class FakeMessage(discord.Message):
 	author = None
 	guild = None
 
-	def __init__(self, id, type, author, guild):
+	def __init__(self, id, type, author, guild, embeds=None):
 		self.id = id
 		self.type = type
 		self.author = author
 		self.guild = guild
+		self.embeds = embeds or []
 		self.deleted = False
 
 	async def delete(self, *a, **kw):
@@ -133,11 +135,19 @@ class FakeRole:
 		self.name = name
 
 
+class FakeBotUser:
+	id = 987654321000000001
+	bot = True
+
+
 class FakeIntroChannel:
 	def __init__(self):
 		self.sent = []
 		self.messages: dict[int, FakeMessage] = {}
 		self.fail_fetch_with: Exception | None = None
+		self.history_messages: list = []
+		self.overwrites: dict = {}
+		self.perm_sets: list = []
 
 	async def send(self, content=None, **kw):
 		self.sent.append({"content": content, "embed": kw.get("embed")})
@@ -154,22 +164,56 @@ class FakeIntroChannel:
 			)
 		return msg
 
+	def history(self, limit=None):
+		async def _gen():
+			for m in self.history_messages:
+				yield m
+		return _gen()
+
+	@staticmethod
+	def _key(target):
+		return target.id if hasattr(target, "id") else target
+
+	def overwrites_for(self, target):
+		# returns the STORED overwrite (not a copy) so mutations made by the
+		# code under test persist, like a real channel's overwrite object
+		return self.overwrites.get(self._key(target), discord.PermissionOverwrite())
+
+	async def set_permissions(self, target, overwrite=None, reason=None, **kw):
+		self.overwrites[self._key(target)] = overwrite
+		self.perm_sets.append(self._key(target))
+
 
 class FakeGuild:
 	id = 1219601473948614737
 
 	def __init__(self):
 		self._intro = FakeIntroChannel()
+		self._new = FakeIntroChannel()
 		self._role = FakeRole(onboarding.INTRO_ROLE_ID, "introductions")
+		self._new_role = FakeRole(onboarding.NEW_ROLE_ID, "new")
+		self._everyone = FakeRole(self.id, "@everyone")
+
+	@property
+	def default_role(self):
+		return self._everyone
 
 	def get_role(self, role_id):
-		return self._role if role_id == onboarding.INTRO_ROLE_ID else None
+		if role_id == onboarding.INTRO_ROLE_ID:
+			return self._role
+		if role_id == onboarding.NEW_ROLE_ID:
+			return self._new_role
+		return None
 
 	async def fetch_role(self, role_id):
 		return self.get_role(role_id)
 
 	def get_channel(self, channel_id):
-		return self._intro if channel_id == onboarding.INTRO_CHANNEL_ID else None
+		if channel_id == onboarding.INTRO_CHANNEL_ID:
+			return self._intro
+		if channel_id == onboarding.NEW_CHANNEL_ID:
+			return self._new
+		return None
 
 	def get_channel_or_thread(self, channel_id):
 		return self.get_channel(channel_id)
@@ -205,6 +249,8 @@ def reset():
 	guild = FakeGuild()
 	member = FakeMember(UID)
 	member.guild = guild
+	# _delete_welcome resolves the channel through the shared singleton
+	shared.client = types.SimpleNamespace(get_channel=guild.get_channel, fetch_channel=guild.fetch_channel)
 	return guild, member
 
 
@@ -299,13 +345,31 @@ def test_accept_with_valid_record_still_locked():
 def test_accept_fresh_grants_role():
 	"""No record at all: the normal first-time flow (guard against regressions)."""
 	guild, member = reset()
+	member.roles = [guild._new_role]  # they joined, so they hold the new role
 	interaction = FakeInteraction(member, guild)
 	asyncio.run(onboarding.handle_accept(interaction))
 	assert member.added_roles, "intro role was not granted"
+	assert guild._new_role in member.removed_roles, "new role was not removed on accept"
 	content = interaction.response.sent[-1]["content"]
 	assert "Thanks for agreeing" in content, f"wrong response: {content!r}"
 	assert intro_store == {}, "fresh accept must not create an intro row"
-	print("PASS: fresh accept grants the role")
+	print("PASS: fresh accept grants the intro role and removes the new role")
+
+
+def test_accept_leaves_welcome_message_in_new():
+	"""Accepting the rules no longer deletes the welcome message (it stays for
+	the still-pending members), and the welcome row survives for rejoin cleanup."""
+	guild, member = reset()
+	member.roles = [guild._new_role]
+	welcome_store[UID] = {"message_id": WELCOME_MSG_ID}
+	welcome_msg = FakeMessage(WELCOME_MSG_ID, discord.MessageType.default, FakeBotUser(), guild)
+	guild._new.messages[WELCOME_MSG_ID] = welcome_msg
+	interaction = FakeInteraction(member, guild)
+	asyncio.run(onboarding.handle_accept(interaction))
+	assert UID in welcome_store, "welcome row was deleted on accept"
+	assert not welcome_msg.deleted, "welcome message was deleted on accept"
+	assert guild._new_role in member.removed_roles, "new role was not removed"
+	print("PASS: accepting the rules leaves the welcome message in #new")
 
 
 def test_transient_verification_failure_keeps_record():
@@ -354,20 +418,76 @@ def test_join_with_system_message_tombstone_gets_welcome():
 	put_intro_row(888000000000000001)
 	guild._intro.messages[888000000000000001] = make_system_message(guild, member)
 	asyncio.run(onboarding.on_member_join(member))
-	assert guild._intro.sent, "welcome was skipped for a tombstoned record"
+	assert guild._new.sent, "welcome was skipped for a tombstoned record"
 	assert UID in welcome_store, "welcome pointer was not saved"
 	assert UID not in intro_store, "tombstone row was not cleared on join"
-	print("PASS: tombstoned rejoin gets a fresh welcome")
+	assert guild._new_role in member.added_roles, "new role was not granted on join"
+	print("PASS: tombstoned rejoin gets a fresh welcome in #new plus the new role")
 
 
 def test_join_with_valid_record_skips_welcome():
-	"""A rejoining member with a genuine intro gets no welcome (one per lifetime)."""
+	"""A rejoining member with a genuine intro gets no welcome (one per lifetime)
+	and no new role: #new access is tied to actually being welcomed, and an
+	already-onboarded member doesn't need the welcome channel."""
 	guild, member = reset()
 	put_intro_row(999000000000000001)
 	guild._intro.messages[999000000000000001] = make_real_message(guild, member, 999000000000000001)
 	asyncio.run(onboarding.on_member_join(member))
-	assert not guild._intro.sent, "welcome sent despite a valid intro record"
-	print("PASS: valid prior intro still suppresses the welcome")
+	assert not guild._new.sent, "welcome sent despite a valid intro record"
+	assert member.added_roles == [], "new role granted despite no welcome being sent"
+	print("PASS: valid prior intro suppresses the welcome and the new role")
+
+
+def test_rejoin_replaces_stale_welcome():
+	"""A member's welcome from a previous join is deleted before a fresh one is posted."""
+	guild, member = reset()
+	welcome_store[UID] = {"message_id": WELCOME_MSG_ID}
+	stale_welcome = FakeMessage(WELCOME_MSG_ID, discord.MessageType.default, FakeBotUser(), guild)
+	guild._new.messages[WELCOME_MSG_ID] = stale_welcome
+	asyncio.run(onboarding.on_member_join(member))
+	assert stale_welcome.deleted, "stale welcome from the previous join was not deleted"
+	assert UID in welcome_store, "fresh welcome pointer was not saved"
+	assert guild._new.sent, "fresh welcome was not posted"
+	print("PASS: a rejoin deletes the old welcome before posting a fresh one")
+
+
+def test_wipe_intro_welcomes_deletes_only_bot_welcomes():
+	"""The startup wipe removes bot-authored welcome embeds from #intro and
+	touches nothing else (user posts, other bot messages)."""
+	guild, member = reset()
+	bot_author = FakeBotUser()
+	welcome_msg = FakeMessage(111000000000000001, discord.MessageType.default, bot_author, guild,
+		embeds=[types.SimpleNamespace(title=onboarding.WELCOME_EMBED_TITLE)])
+	user_msg = make_real_message(guild, member, 111000000000000002)
+	other_bot_msg = FakeMessage(111000000000000003, discord.MessageType.default, bot_author, guild,
+		embeds=[types.SimpleNamespace(title="Some other bot embed")])
+	welcome_msg2 = FakeMessage(111000000000000004, discord.MessageType.default, bot_author, guild,
+		embeds=[types.SimpleNamespace(title=onboarding.WELCOME_EMBED_TITLE)])
+	guild._intro.history_messages = [welcome_msg, user_msg, other_bot_msg, welcome_msg2]
+	client = types.SimpleNamespace(user=bot_author, get_channel=guild.get_channel, fetch_channel=guild.fetch_channel)
+	deleted = asyncio.run(onboarding.wipe_intro_welcomes(client, guild))
+	assert deleted == [welcome_msg.id, welcome_msg2.id], f"wrong wipe set: {deleted}"
+	assert welcome_msg.deleted and welcome_msg2.deleted
+	assert not user_msg.deleted, "a user's intro was deleted by the wipe"
+	assert not other_bot_msg.deleted, "an unrelated bot message was deleted by the wipe"
+	print("PASS: the startup wipe deletes only bot-sent welcome messages in #intro")
+
+
+def test_ensure_new_permissions_sets_and_is_idempotent():
+	"""#new: @everyone loses View Channel, the new role gains it but loses Send."""
+	guild, member = reset()
+	client = types.SimpleNamespace(user=FakeBotUser(), get_channel=guild.get_channel, fetch_channel=guild.fetch_channel)
+	asyncio.run(onboarding.ensure_new_permissions(client, guild))
+	everyone_ow = guild._new.overwrites[guild.id]  # default_role's id IS the guild id
+	assert everyone_ow.view_channel is False, "@everyone was not denied View Channel on #new"
+	role_ow = guild._new.overwrites[onboarding.NEW_ROLE_ID]
+	assert role_ow.view_channel is True, "new role was not granted View Channel"
+	assert role_ow.send_messages is False, "new role was not denied Send Messages"
+	assert sorted(guild._new.perm_sets) == sorted([guild.id, onboarding.NEW_ROLE_ID])
+	# second run: overwrites are already correct, nothing more is set
+	asyncio.run(onboarding.ensure_new_permissions(client, guild))
+	assert guild._new.perm_sets == [guild.id, onboarding.NEW_ROLE_ID], "permissions were re-applied on the second run"
+	print("PASS: #new is locked to the new role (view only) and the lock is idempotent")
 
 
 # ---- runner ----

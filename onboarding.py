@@ -8,7 +8,12 @@ from pynamodb.attributes import NumberAttribute
 RULES_CHANNEL_ID = 1223404781440208977
 INTRO_CHANNEL_ID = 1219601598255464528
 INTRO_ROLE_ID = 1475608039301054687
+# #new: bot-posted welcome channel; visible only to members holding the
+# `new` role (granted on join, removed when the rules are accepted)
+NEW_CHANNEL_ID = 1219605003111763981
+NEW_ROLE_ID = 1572776661957607454
 ACCEPT_BUTTON_ID = "rallybot:accept_rules"
+WELCOME_EMBED_TITLE = "Welcome to the Chicago Anime Hangouts Discord!"
 
 RULES_MESSAGE = (
 	"**Please read the rules above, then click the button below to agree.**\n"
@@ -31,7 +36,13 @@ class Intro(RallyBotModel):
 
 
 class Welcome(RallyBotModel):
-	"""Pending welcome message in #intro (partition 'welcome', sort = user snowflake)."""
+	"""Welcome message in #new (partition 'welcome', sort = user snowflake).
+
+	The row - and the message - survive rules acceptance now: the message
+	stays visible to the remaining pending new members. The row's only job
+	is letting a rejoining member's fresh join clean up their stale
+	welcome from a previous join.
+	"""
 	message_id = NumberAttribute(null=True)
 
 	def __init__(self, **kwargs) -> None:
@@ -84,6 +95,47 @@ async def _get_intro_role(guild: discord.Guild) -> discord.Role | None:
 			print(f"ERROR: could not fetch intro role {INTRO_ROLE_ID}: {e}")
 			return None
 	return role
+
+
+async def _get_new_role(guild: discord.Guild) -> discord.Role | None:
+	role = guild.get_role(NEW_ROLE_ID)
+	if role is None:
+		try:
+			role = await guild.fetch_role(NEW_ROLE_ID)
+		except Exception as e:
+			print(f"ERROR: could not fetch new-member role {NEW_ROLE_ID}: {e}")
+			return None
+	return role
+
+
+async def _grant_new_role(member: discord.Member) -> None:
+	"""Give the joiner the `new` role so they can see #new. Best-effort."""
+	role = await _get_new_role(member.guild)
+	if role is None:
+		return
+	if role in member.roles:
+		return
+	try:
+		await member.add_roles(role, reason="RallyBot: new member - #new access until rules accepted")
+		print(f"Granted new-member role to {member.id}")
+	except discord.Forbidden:
+		print(f"ERROR: forbidden while adding new-member role to {member.id} - is the bot's role above the new role?")
+	except Exception as e:
+		print(f"ERROR: failed to add new-member role to {member.id}: {e}")
+
+
+async def _remove_new_role(member: discord.Member, guild: discord.Guild) -> None:
+	"""Take away #new access after rules acceptance. Best-effort, idempotent."""
+	role = await _get_new_role(guild)
+	if role is None or role not in member.roles:
+		return
+	try:
+		await member.remove_roles(role, reason="RallyBot: accepted the rules; #new access removed")
+		print(f"Removed new-member role from {member.id}")
+	except discord.Forbidden:
+		print(f"ERROR: forbidden while removing new-member role from {member.id} - is the bot's role above the new role?")
+	except Exception as e:
+		print(f"ERROR: failed to remove new-member role from {member.id}: {e}")
 
 
 # ordinary user-authored messages; anything else (system notices etc.) is
@@ -156,7 +208,11 @@ async def _notify_author(member: discord.Member, text: str) -> None:
 
 
 async def _delete_welcome(user_id: int) -> None:
-	"""Delete the user's welcome message in #intro (auto-cleanup after accepting rules).
+	"""Delete a member's stale welcome message in #new (cleanup on rejoin).
+
+	Welcome messages are no longer deleted when the rules are accepted, so
+	the only caller is on_member_join removing the previous join's welcome
+	before posting a fresh one.
 
 	The ddb row is deleted even if the discord-side deletion fails, so a stale
 	row can't block future welcomes.
@@ -178,7 +234,7 @@ async def _delete_welcome(user_id: int) -> None:
 		print(f"(quiet) would delete welcome message {welcome.message_id} for {user_id}")
 		return
 	try:
-		channel = shared.client.get_channel(INTRO_CHANNEL_ID) or await shared.client.fetch_channel(INTRO_CHANNEL_ID)
+		channel = shared.client.get_channel(NEW_CHANNEL_ID) or await shared.client.fetch_channel(NEW_CHANNEL_ID)
 		message = await channel.fetch_message(int(welcome.message_id))
 		await message.delete()
 	except discord.NotFound:
@@ -199,8 +255,9 @@ async def handle_accept(interaction: discord.Interaction) -> None:
 		await interaction.response.send_message("Something went wrong (intro role missing) - please contact a moderator.", ephemeral=True)
 		return
 	if role in member.roles:
-		# double click / role already present: clean up any stale welcome and confirm
-		await _delete_welcome(member.id)
+		# double click / role already present: make sure #new access is gone
+		# (the welcome message stays - other pending members still see it)
+		await _remove_new_role(member, guild)
 		await interaction.response.send_message(
 			f"You've already agreed to the rules - go ahead and post your introduction in <#{INTRO_CHANNEL_ID}>!",
 			ephemeral=True,
@@ -221,7 +278,7 @@ async def handle_accept(interaction: discord.Interaction) -> None:
 			print(f"WARN: could not verify intro record for {member.id}; treating as already-posted")
 	if record is not None:
 		# rejoined member who already used their one intro: no role, no second intro
-		await _delete_welcome(member.id)
+		await _remove_new_role(member, guild)
 		await interaction.response.send_message(
 			"Welcome back! You've already posted your introduction, so the intro channel stays locked for you - everything else is open. Enjoy!",
 			ephemeral=True,
@@ -239,11 +296,13 @@ async def handle_accept(interaction: discord.Interaction) -> None:
 		return
 	await interaction.response.send_message(
 		f"Thanks for agreeing to the rules! You can now post **one** introduction in <#{INTRO_CHANNEL_ID}> - "
-		"the posting permission is removed automatically right after your post.",
+		"the posting permission is removed automatically right after your post. "
+		f"You'll also stop seeing <#{NEW_CHANNEL_ID}> now - that's expected.",
 		ephemeral=True,
 	)
-	# the welcome message has done its job once the rules are accepted
-	await _delete_welcome(member.id)
+	# rules accepted: #new access goes away (the welcome message stays up for
+	# the members who are still onboarding)
+	await _remove_new_role(member, guild)
 
 
 class RulesAcceptView(discord.ui.View):
@@ -433,10 +492,14 @@ async def on_member_join(member: discord.Member):
 	# remove a stale welcome from a previous join before sending a fresh one
 	await _delete_welcome(member.id)
 	if shared.quiet:
-		print(f"(quiet) would send welcome message in #intro for {member.id}")
+		print(f"(quiet) would grant the new-member role and send a welcome in #new for {member.id}")
 		return
+	# the `new` role is what makes #new visible to the joiner; grant it before
+	# the welcome is posted so the message doesn't land in a channel they
+	# can't see yet
+	await _grant_new_role(member)
 	embed = discord.Embed(
-		title="Welcome to the Chicago Anime Hangouts Discord!",
+		title=WELCOME_EMBED_TITLE,
 		color=discord.Color.blurple(),
 		timestamp=discord.utils.utcnow(),
 	)
@@ -455,11 +518,11 @@ async def on_member_join(member: discord.Member):
 		value="The rest of the server is open to you right away. Have fun!",
 		inline=False,
 	)
-	embed.set_footer(text="You must accept the rules before you can post in this channel.")
+	embed.set_footer(text="This channel will disappear from your sidebar once you accept the rules.")
 	try:
-		channel = member.guild.get_channel(INTRO_CHANNEL_ID) or await shared.client.fetch_channel(INTRO_CHANNEL_ID)
+		channel = member.guild.get_channel(NEW_CHANNEL_ID) or await shared.client.fetch_channel(NEW_CHANNEL_ID)
 	except Exception as e:
-		print(f"ERROR: could not resolve intro channel {INTRO_CHANNEL_ID} for welcome: {e}")
+		print(f"ERROR: could not resolve new channel {NEW_CHANNEL_ID} for welcome: {e}")
 		return
 	try:
 		welcome_message = await channel.send(
@@ -467,7 +530,7 @@ async def on_member_join(member: discord.Member):
 			embed=embed,
 		)
 	except discord.Forbidden:
-		print(f"WARN: no permission to send welcome message in intro channel for {member.id}")
+		print(f"WARN: no permission to send welcome message in #new for {member.id}")
 		return
 	except Exception as e:
 		print(f"ERROR: failed to send welcome message for {member.id}: {e}")
@@ -550,6 +613,94 @@ async def handle_intro_message(message: discord.Message):
 	print(f"Recorded intro post {message.id} from {message.author.id}; intro role removed.")
 
 
+async def ensure_new_permissions(client: discord.Client, guild: discord.Guild) -> None:
+	"""Gate #new to the `new` role: deny @everyone view, allow the role (idempotent).
+
+	New joiners get the role in on_member_join; accepting the rules removes
+	it, which takes away their read access to #new. The role is also denied
+	Send Messages so #new stays a bot-posted welcome channel.
+	"""
+	if shared.quiet:
+		print("(quiet) skipping new channel permission check")
+		return
+	try:
+		channel = client.get_channel(NEW_CHANNEL_ID) or await client.fetch_channel(NEW_CHANNEL_ID)
+	except Exception as e:
+		print(f"ERROR: could not resolve new channel {NEW_CHANNEL_ID}: {e}")
+		return
+	try:
+		everyone = channel.overwrites_for(guild.default_role)
+		if everyone.view_channel is not False:
+			everyone.view_channel = False
+			await channel.set_permissions(guild.default_role, overwrite=everyone, reason="RallyBot: #new is for pending new members only")
+			print("Locked #new: denied View Channel for @everyone.")
+	except Exception as e:
+		print(f"ERROR: failed to set @everyone overwrite on new channel: {e}")
+	try:
+		role = await _get_new_role(guild)
+		if role is None:
+			return
+		role_overwrite = channel.overwrites_for(role)
+		changed = False
+		if role_overwrite.view_channel is not True:
+			role_overwrite.view_channel = True
+			changed = True
+		if role_overwrite.send_messages is not False:
+			role_overwrite.send_messages = False
+			changed = True
+		if changed:
+			await channel.set_permissions(role, overwrite=role_overwrite, reason="RallyBot: pending new members may read #new (send denied)")
+			print("Granted the new-member role View Channel in #new (Send Messages denied).")
+	except Exception as e:
+		print(f"ERROR: failed to set new-member role overwrite on new channel: {e}")
+
+
+async def wipe_intro_welcomes(client: discord.Client, guild: discord.Guild) -> list[int]:
+	"""Delete every bot-sent welcome message left in #intro (runs each startup).
+
+	Welcome messages used to be posted in #intro; they now go to #new. This
+	sweeps #intro's history and removes any surviving bot-authored welcome
+	embeds, matched by author + embed title so nothing else in the channel
+	is touched. After the first run it is a cheap no-op scan. Returns the
+	ids of the messages it deleted (empty in quiet mode).
+	"""
+	me = client.user
+	if me is None:
+		print("WARN: wipe_intro_welcomes ran before the client was ready; skipping")
+		return []
+	try:
+		channel = client.get_channel(INTRO_CHANNEL_ID) or await client.fetch_channel(INTRO_CHANNEL_ID)
+	except Exception as e:
+		print(f"ERROR: could not resolve intro channel {INTRO_CHANNEL_ID} for the welcome wipe: {e}")
+		return []
+	stale: list[discord.Message] = []
+	try:
+		async for message in channel.history(limit=None):
+			if message.author.id != me.id:
+				continue
+			if any(getattr(e, "title", None) == WELCOME_EMBED_TITLE for e in message.embeds):
+				stale.append(message)
+	except Exception as e:
+		print(f"ERROR: failed to sweep #intro history for old welcome messages: {e}")
+		return []
+	deleted: list[int] = []
+	for message in stale:
+		if shared.quiet:
+			print(f"(quiet) would delete old welcome message {message.id} in #intro")
+			continue
+		try:
+			await message.delete()
+			deleted.append(message.id)
+			print(f"Deleted old welcome message {message.id} in #intro")
+		except discord.NotFound:
+			pass  # already gone
+		except Exception as e:
+			print(f"WARN: failed to delete old welcome message {message.id}: {e}")
+	if deleted:
+		print(f"Wiped {len(deleted)} old welcome message(s) from #intro")
+	return deleted
+
+
 def setup(client: discord.Client, guild: discord.Guild) -> None:
 	"""Register persistent UI listeners for the onboarding flow."""
 	# persistent view: discord.py replays button clicks after restarts because
@@ -561,3 +712,5 @@ async def startup_checks(client: discord.Client, guild: discord.Guild) -> None:
 	"""Idempotent onboarding maintenance run once at startup."""
 	await ensure_rules_message(client, guild)
 	await ensure_intro_permissions(client, guild)
+	await ensure_new_permissions(client, guild)
+	await wipe_intro_welcomes(client, guild)
