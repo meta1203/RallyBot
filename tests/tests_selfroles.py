@@ -141,10 +141,15 @@ class FakeResponse:
 	def __init__(self):
 		self.edits: list[dict] = []
 		self.sends: list[dict] = []
+		self.deferrals = 0
 		self.done = False
 
 	async def edit_message(self, **kwargs):
 		self.edits.append(kwargs)
+
+	async def defer(self, *args, **kwargs):
+		# component interactions defer as a message update (no params used)
+		self.deferrals += 1
 
 	async def send_message(self, *args, **kwargs):
 		entry = dict(kwargs)
@@ -177,6 +182,12 @@ def make_interaction(member, guild):
 	inter.user = member
 	inter.guild = guild
 	inter.response = FakeResponse()
+
+	async def fake_edit_original(**kwargs):
+		# post-defer edits land in the same list the edit_message checks read
+		inter.response.edits.append(kwargs)
+
+	inter.edit_original_response = fake_edit_original
 	return inter
 
 
@@ -238,6 +249,7 @@ inter = make_interaction(member, guild)
 asyncio.run(view.apply_selection(inter, select))
 check("worn role removed", member.removed == [1], f"{member.removed}")
 check("new role added", member.added == [2], f"{member.added}")
+check("interaction acked via defer", inter.response.deferrals == 1, f"{inter.response.deferrals}")
 refreshed = inter.response.edits[0]["view"]
 check("v2 edit carries no content field", "content" not in inter.response.edits[0], f"{list(inter.response.edits[0])}")
 check("status header clean after success", refreshed._status == refreshed.DEFAULT_STATUS, refreshed._status)
@@ -254,6 +266,7 @@ asyncio.run(view.apply_selection(inter, select))
 check("exclusive multi-pick: nothing added", member.added == [], f"{member.added}")
 check("exclusive multi-pick: nothing removed", member.removed == [], f"{member.removed}")
 check("exclusive warning shown", "one" in inter.response.edits[0]["view"]._status, inter.response.edits[0]["view"]._status)
+check("fast path edits directly (no defer)", inter.response.deferrals == 0, f"{inter.response.deferrals}")
 
 # ================= 5. non-exclusive category allows multiple =================
 reset_store()

@@ -173,6 +173,13 @@ class SelfRolePicker(discord.ui.LayoutView):
 		if not isinstance(member, discord.Member):
 			await interaction.response.edit_message(view=self._rebuild(status="⚠️ Something went wrong — please run /rally roles again."))
 			return
+		# Discord invalidates the interaction token ~3s after the click; the
+		# add/remove_roles REST calls can blow past that window (rate limits,
+		# member fetch) and the final edit_message would 404 "Unknown
+		# interaction" (10062). Acknowledge immediately, do the slow work,
+		# then edit the original message. Component interactions defer as a
+		# message update, so the ephemeral picker stays put.
+		await interaction.response.defer()
 		errors: list[str] = []
 		try:
 			if to_add:
@@ -196,7 +203,10 @@ class SelfRolePicker(discord.ui.LayoutView):
 			refreshed = self._rebuild(status="⚠️ " + " ".join(errors))
 		else:
 			refreshed = self._rebuild()
-		await interaction.response.edit_message(view=refreshed)
+		try:
+			await interaction.edit_original_response(view=refreshed)
+		except discord.NotFound:
+			pass  # picker already dismissed or the interaction token expired
 
 	def _rebuild(self, status: str | None = None) -> "SelfRolePicker":
 		"""A fresh picker reflecting the member's (updated) roles."""
