@@ -320,7 +320,15 @@ class WarnModal(discord.ui.Modal, title="Warn User"):
 			default_values=[discord.Object(id=user_id, type=discord.User)] if user_id else None,
 			custom_id="rallybot_warn_user_select",
 		)
-		self.add_item(self.user_select)
+		# Selects in modals must be wrapped in a Label (type 18); a bare
+		# select gets ActionRow-wrapped by Modal.to_components, which the
+		# API rejects (50035: action row children must be TextInput).
+		self.add_item(
+			discord.ui.Label(
+				text="User to warn",
+				component=self.user_select,
+			)
+		)
 
 	async def on_submit(self, interaction: discord.Interaction):
 		if not _is_moderator(interaction):
