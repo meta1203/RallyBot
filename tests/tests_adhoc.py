@@ -351,8 +351,15 @@ async def main():
 		return ai_responses.pop(0)
 	llm.ai_extract_event = _fake_extract
 
+	# the default extraction start must stay in the FUTURE: the pipeline's
+	# past-event guard forbids reanalysis of started one-off records, so a
+	# hardcoded date silently decays the "edited_at triggers reanalysis"
+	# scenario once the calendar passes it (it decayed on 2026-11-10)
+	future_start = (dt.datetime.now(dt.timezone(dt.timedelta(hours=-6)))
+			+ dt.timedelta(days=30)).replace(hour=19, minute=0, second=0, microsecond=0)
+
 	def make_extraction(**over):
-		base = {"is_event": True, "title": "Board Game Night", "start": "2026-11-10T19:00:00-06:00",
+		base = {"is_event": True, "title": "Board Game Night", "start": future_start.isoformat(),
 			"end": None, "duration_minutes": None, "location": "The Game Room", "online": False,
 			"description": "Bring your favorite games.", "category": "gaming", "missing": []}
 		base.update(over)
@@ -381,7 +388,7 @@ async def main():
 	check("row created with state event", row.state == "event" and row.event_sort == t.id)
 	check("event row written with source forum", ev.source == "forum" and ev.sort == t.id)
 	check("event link is the forum post", ev.link == f"https://discord.com/channels/{shared_mod.shared.guild.id}/{t.id}")
-	start = dt.datetime.fromisoformat("2026-11-10T19:00:00-06:00")
+	start = future_start
 	check("1-hour default endtime", ev.endtime == start + dt.timedelta(hours=1))
 	check("created_at stamped", ev.created_at is not None)
 	check("no scheduled event / no forum thread id", int(ev.snowflake_id) == 0 and ev.forum_thread_id is None)
@@ -797,13 +804,17 @@ async def main():
 	dates_ft = adhoc._upcoming_occurrence_dates({"kind": "monthly", "ordinal": 1, "weekday": 1, "hour": 19, "minute": 0}, wed_noon, wed_noon + adhoc.OCCURRENCE_HORIZON)
 	check("first-Tuesday horizon keeps next occurrence", dates_ft == [dt.datetime(2026, 12, 1, 19, 0, tzinfo=ct)])
 
-	# full pipeline: a first-Tuesday standing post materializes Dec 1
+	# full pipeline: a first-Tuesday standing post materializes the NEXT
+	# first Tuesday (clock-anchored: the hardcoded "Dec 1 2026" this scenario
+	# originally used decayed once the calendar passed it)
 	reset_scenario()
+	next_ft = adhoc._next_occurrence({"kind": "monthly", "ordinal": 1, "weekday": 1, "hour": 19, "minute": 0},
+			dt.datetime.now(shared_mod.shared.central_time))
 	t = new_post(910000000000000050, name="Northwest Burbs Monthly Noodle Tour", content="First Tuesday of every month, 7pm, rotating northwest suburbs!")
-	ai_responses.append(make_extraction(title="Northwest Burbs Monthly Noodle Tour", start="2026-12-01T19:00:00-06:00", recurrence={"kind": "monthly", "ordinal": "first", "weekday": "tuesday", "time": "19:00"}))
+	ai_responses.append(make_extraction(title="Northwest Burbs Monthly Noodle Tour", start=next_ft.isoformat(), recurrence={"kind": "monthly", "ordinal": "first", "weekday": "tuesday", "time": "19:00"}))
 	await adhoc.process_thread(t)
 	occs5 = [ev for ev in event_rows.values() if ev.source == "forum" and int(ev.snowflake_id or 0) == t.id]
-	check("first-Tuesday series materialized", len(occs5) == 1 and occs5[0].start_time == dt.datetime(2026, 12, 1, 19, 0, tzinfo=ct))
+	check("first-Tuesday series materialized", len(occs5) == 1 and occs5[0].start_time == next_ft)
 	check("ordinal reply states the interpretation", any("monthly event on the first Tuesdays at 7:00 PM" in c for _, c in captured["sends"]))
 
 	# ---- task 13b: missing-info post + nonpublic tag -> reply (regression) ----

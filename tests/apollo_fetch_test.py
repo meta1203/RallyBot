@@ -93,7 +93,7 @@ with mock.patch.object(events.requests, 'get', return_value=FakeResp()), \
 	parsed = events._meetup_url_to_json('https://meetup.example/events/')
 
 check("sample parses to a list", isinstance(parsed, list))
-check("sample yields 30 events", isinstance(parsed, list) and len(parsed) == 30,
+check("sample yields 31 events", isinstance(parsed, list) and len(parsed) == 31,
 		f"got {len(parsed) if isinstance(parsed, list) else parsed!r}")
 
 sample_events = parsed if isinstance(parsed, list) else []
@@ -106,7 +106,7 @@ check("venue __ref inlined (name/address/city present)",
 # (the expectation is derived from the same frozen instant fetch_meetup_events
 # sees, via the events.dt patch in the with statement below)
 now = FROZEN
-active_future_ids = sorted(int(e['id']) for e in sample_events
+active_future_ids = sorted(events._event_sort_key(e['id']) for e in sample_events
 		if e['status'] == 'ACTIVE'
 		and datetime.fromisoformat(e['dateTime']) >= now)
 
@@ -123,7 +123,7 @@ check("created_at stamped on all new events",
 		all(e.created_at is not None for e in result),
 		str([e.sort for e in result if e.created_at is None]))
 
-past_ids = [int(e['id']) for e in sample_events
+past_ids = [events._event_sort_key(e['id']) for e in sample_events
 		if e['status'] == 'ACTIVE' and datetime.fromisoformat(e['dateTime']) < now]
 check("sample contains past ACTIVE events (test validity)", len(past_ids) > 0, str(past_ids))
 check("past ACTIVE events skipped",
@@ -131,12 +131,35 @@ check("past ACTIVE events skipped",
 		str([p for p in past_ids if p in got_ids]))
 check("cancelled event 312553841 skipped", 312553841 not in got_ids)
 
+# recurring-series occurrences carry alphanumeric token ids (upstream change,
+# Dec 2026): they must be saved under their decoded numeric sort key with the
+# original token preserved in meetup_id
+token_id = 'hgxtokenoffline1'
+token_sort = events._event_sort_key(token_id)
+saved_token = store.get(('event', token_sort))
+check("token event present in sample (test validity)", token_id in sample_by_id,
+		str(sorted(e['id'] for e in sample_events if not e['id'].isdigit())))
+check("token id maps to a numeric sort key distinct from any numeric id",
+		isinstance(token_sort, int) and token_sort >= 10**12, str(token_sort))
+check("token event saved under its decoded sort key", saved_token is not None)
+if saved_token:
+	check("token event keeps its meetup_id", saved_token.get('meetup_id') == token_id,
+			repr(saved_token.get('meetup_id')))
+	check("token event location built from inlined venue",
+			'Goblin Market' in (saved_token.get('location') or ''), repr(saved_token.get('location')))
+	check("token event link uses the token id",
+			(saved_token.get('link') or '').endswith(f"/events/{token_id}/"), repr(saved_token.get('link')))
+check("every saved event records its meetup_id",
+		all(v.get('meetup_id') for v in store.values()),
+		str([k for k, v in store.items() if not v.get('meetup_id')]))
+
+sample_by_sort = {events._event_sort_key(e['id']): e for e in sample_events}
 saved314 = store.get(('event', 314490702))
 check("event 314490702 skipped (past) so not saved", saved314 is None)
 future_id = active_future_ids[0] if active_future_ids else None
 saved_future = store.get(('event', future_id)) if future_id else None
 if saved_future:
-	src = sample_by_id[str(future_id)]
+	src = sample_by_sort[future_id]
 	check("title set from json", saved_future['title'] == src['title'].strip())
 	check("location built from inlined venue",
 			src['venue']['name'] in saved_future['location'], repr(saved_future['location']))

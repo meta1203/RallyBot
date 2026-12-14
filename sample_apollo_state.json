@@ -639,6 +639,41 @@
 					"id": "2076285936",
 					"member": { "__ref": "Member:216598402" }
 				},
+				"Event:hgxtokenoffline1": {
+					"__typename": "Event",
+					"id": "hgxtokenoffline1",
+					"title": "Token ID Offline Test Event (Goblin Market)",
+					"eventUrl": "https://www.meetup.com/chicago-anime-hangouts/events/hgxtokenoffline1/",
+					"description": "Offline fixture event exercising alphanumeric recurring-series token ids (meetup started assigning these to series occurrences in Dec 2026).",
+					"isSaved": false,
+					"group": { "__ref": "Group:37536316" },
+					"creatorMember": { "__ref": "Member:327374368" },
+					"feeSettings": null,
+					"venue": { "__ref": "Venue:27808280" },
+					"dateTime": "2026-10-20T14:00:00-05:00",
+					"createdTime": "2026-09-01T12:00:00-05:00",
+					"endTime": "2026-10-20T16:00:00-05:00",
+					"going": { "__typename": "GoingRsvpConnection", "totalCount": 3 },
+					"isAttending": false,
+					"isOnline": false,
+					"eventType": "PHYSICAL",
+					"status": "ACTIVE",
+					"series": {
+						"__typename": "Series",
+						"description": "Every 3rd Tuesday of the month (fixture)",
+						"weeklyRecurrence": null,
+						"monthlyRecurrence": {
+							"__typename": "MonthlyRecurrenceInfo",
+							"monthlyDayOfWeek": "TUESDAY",
+							"monthlyWeekOfMonth": 3
+						}
+					},
+					"rsvpState": "JOIN_OPEN",
+					"maxTickets": 0,
+					"actions": [],
+					"isNetworkEvent": false,
+					"networkEvent": null
+				},
 				"Event:314490702": {
 					"__typename": "Event",
 					"id": "314490702",

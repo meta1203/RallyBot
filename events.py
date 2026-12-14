@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from bs4 import BeautifulSoup, Tag
 import datetime as dt
 from apscheduler.util import astimezone
+import hashlib
 import re
 import os
 import json
@@ -17,7 +18,34 @@ from traceback import format_exc as get_stacktrace
 from pynamodb.exceptions import AttributeDeserializationError, DeleteError
 from pynamodb.attributes import UnicodeAttribute, NumberAttribute, UTCDateTimeAttribute, BooleanAttribute
 
-guid_finder = re.compile("https://www.meetup.com/chicago-anime-hangouts/events/([0-9]+)/")
+# event ids in urls are numeric for standalone events, but recurring-series
+# occurrences get alphanumeric base36 tokens (e.g. "hgxhcvykcdbkb")
+guid_finder = re.compile(r"https://www\.meetup\.com/chicago-anime-hangouts/events/([0-9a-z]+)/")
+
+# meetup ids are ~9-10 digit numbers; any base36 token of 8+ chars decodes
+# above this, so the decode can never collide with a numeric id
+_SORT_KEY_TOKEN_FLOOR = 10 ** 12
+
+
+def _event_sort_key(event_id: str) -> int:
+	"""Map a meetup event id to the numeric DDB sort key.
+
+	The RallyBot table's range key is a NumberAttribute, so an id must become
+	an int. Numeric ids pass through unchanged (existing rows keep their
+	keys); alphanumeric series tokens decode as base36, which is lossless and
+	collision-free for the 13-char tokens meetup emits. Anything else falls
+	back to a stable 64-bit hash of the string.
+	"""
+	event_id = str(event_id)
+	try:
+		return int(event_id)
+	except ValueError:
+		pass
+	if re.fullmatch(r"[0-9a-z]+", event_id):
+		decoded = int(event_id, 36)
+		if decoded >= _SORT_KEY_TOKEN_FLOOR:
+			return decoded
+	return int.from_bytes(hashlib.sha256(event_id.encode()).digest()[:8], "big")
 
 from llm import ai_categorize, categories
 
@@ -32,6 +60,11 @@ class MeetupEvent(RallyBotModel):
 	snowflake_id = NumberAttribute(default=0)
 	category = UnicodeAttribute(null=True)
 	online = BooleanAttribute(default=False)
+	# the meetup event id as a string: numeric for standalone events,
+	# alphanumeric base36 token for recurring-series occurrences. `sort` is
+	# its numeric mapping (see _event_sort_key); the URL must always be built
+	# from this field, never from `sort`.
+	meetup_id = UnicodeAttribute(null=True)
 	# forum pilot fields (see forum.py): forum_thread_id links the event to its
 	# #event-chat forum post; created_at records when the event was first
 	# scheduled (for the weekly digest's "newly planned" section) and is never
@@ -196,6 +229,9 @@ def _meetup_url_to_json(url: str) -> dict | list | int:
 		return -1
 
 def update_event_from_json(event: MeetupEvent, j_item: dict):
+	# keep the real meetup id (numeric or base36 token) for url building;
+	# `sort` is only its numeric mapping
+	event.meetup_id = str(j_item['id'])
 	if not event.category:
 		event.category = ai_categorize(f"{j_item['title'].strip()}\n\n{j_item['description'].strip()}")
 	event.link = j_item['eventUrl']
@@ -212,9 +248,15 @@ def update_event_from_json(event: MeetupEvent, j_item: dict):
 	event.start_time = dt.datetime.fromisoformat(j_item['dateTime'])
 	event.endtime = dt.datetime.fromisoformat(j_item['endTime'])
 	if not event.online:
-		event.location = f"{j_item['venue']['address']}, {j_item['venue']['city']} | {j_item['venue']['name']}"
-		if len(event.location) > 99:
-			event.location = event.location[0:96]+"..."
+		# venue-less in-person events (location TBA) are legitimate on meetup
+		# and carry venue: null; don't crash, fall back to a placeholder
+		venue = j_item.get('venue') or {}
+		if venue.get('name') and venue.get('address') and venue.get('city'):
+			event.location = f"{venue['address']}, {venue['city']} | {venue['name']}"
+			if len(event.location) > 99:
+				event.location = event.location[0:96]+"..."
+		else:
+			event.location = "Location TBD (see event page)"
 	else:
 		event.location = "Online"
 
@@ -232,7 +274,8 @@ def fetch_meetup_events() -> list[MeetupEvent]:
 	for j_item in event_items:
 		guid = "?"
 		try:
-			guid = int(j_item['id'], base=10)
+			raw_id = str(j_item['id'])
+			guid = _event_sort_key(raw_id)
 
 			# unlike the RSS feed, the events page lists past and cancelled
 			# events too; only upcoming ACTIVE events belong in the mirror.
@@ -292,7 +335,11 @@ def fetch_meetup_events_rss() -> list[MeetupEvent]:
 	rss_content = xml_to_dict(response.text)
 	for rss_item in rss_content['rss']['channel']['item']:
 		try:
-			guid = int(guid_finder.match(rss_item['guid']).group(1))
+			guid_match = guid_finder.match(rss_item['guid'])
+			if not guid_match:
+				raise ValueError(f"unparseable rss guid: {rss_item['guid']!r}")
+			raw_id = guid_match.group(1)
+			guid = _event_sort_key(raw_id)
 			j_item = _meetup_url_to_json(rss_item['link'])
 
 			try:
@@ -339,7 +386,9 @@ async def check_existing_event(event: MeetupEvent):
 		# ad hoc record (extracted from a forum post): there is no meetup page
 		# to recheck, and a fetch would 404-delete the record
 		return True
-	url = f"https://www.meetup.com/chicago-anime-hangouts/events/{event.sort}/"
+	# recheck against the real meetup id: `sort` may be a numeric mapping of
+	# a base36 series token, which is not itself a valid url segment
+	url = f"https://www.meetup.com/chicago-anime-hangouts/events/{event.meetup_id or event.sort}/"
 	# the meetup scrape (and the AI categorizer inside update_event_from_json)
 	# are blocking requests; keep them off the event loop
 	j_item = await asyncio.to_thread(_meetup_url_to_json, url)
@@ -351,7 +400,8 @@ async def check_existing_event(event: MeetupEvent):
 	if isinstance(j_item, list):
 		# the single-event page may serve the events-list apollo layout
 		# instead of pageProps.event; dig this event's entry out of the list
-		matches = [e for e in j_item if isinstance(e, dict) and str(e.get('id')) == str(event.sort)]
+		own_id = str(event.meetup_id) if event.meetup_id else str(event.sort)
+		matches = [e for e in j_item if isinstance(e, dict) and str(e.get('id')) == own_id]
 		j_item = matches[0] if matches else None
 	if not isinstance(j_item, dict) or 'status' not in j_item:
 		# unexpected shape or a non-404 error status code (403 rate limit,
@@ -370,7 +420,7 @@ async def check_existing_event(event: MeetupEvent):
 if __name__ == "__main__":
 	from time import sleep
 	for event in MeetupEvent.scan(index_name="timestamp-index", filter_condition=MeetupEvent.timestamp > int(dt.datetime.now(shared.central_time).timestamp() * 1000)):
-		j_item = _meetup_url_to_json(f"https://www.meetup.com/chicago-anime-hangouts/events/{event.sort}/")
+		j_item = _meetup_url_to_json(f"https://www.meetup.com/chicago-anime-hangouts/events/{event.meetup_id or event.sort}/")
 		status = j_item.get('status') if isinstance(j_item, dict) else j_item
 		print(f"DEBUG: rechecked event {event.sort} | {event.title} status: {status}")
 		sleep(5)

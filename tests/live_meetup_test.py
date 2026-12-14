@@ -33,6 +33,7 @@ own requests.get calls have no timeout).
 """
 import datetime as dt
 import os
+import re
 import sys
 import time
 
@@ -187,12 +188,14 @@ def _aware_dt(value):
 	return None
 
 
-def _clean_id(value):
-	"""Event id as int, matching production's int(id, base=10) parsing."""
-	try:
-		return int(value, base=10)
-	except (TypeError, ValueError):
-		return None
+def _event_id(value):
+	"""Event id as a string, matching what production mirrors.
+
+	Meetup ids are numeric for standalone events and alphanumeric base36
+	tokens for recurring-series occurrences (upstream change, Dec 2026).
+	"""
+	text = str(value) if value is not None else ''
+	return text if re.fullmatch(r'[0-9a-z]+', text) else None
 
 
 def _is_upcoming(entry, now):
@@ -207,7 +210,7 @@ def upcoming_ids(payload, now):
 	for entry in payload:
 		if not _is_upcoming(entry, now):
 			continue
-		entry_id = _clean_id(entry.get('id'))
+		entry_id = _event_id(entry.get('id'))
 		if entry_id is not None:
 			ids.append(entry_id)
 	return sorted(ids)
@@ -265,15 +268,19 @@ def stage_list_page(now):
 	if not all(results):
 		return None, [], 'broken'
 
-	bad_ids = [e.get('id') for e in payload if _clean_id(e.get('id')) is None]
+	bad_ids = [e.get('id') for e in payload if _event_id(e.get('id')) is None]
 	bad_dates = [e.get('id') for e in payload if _aware_dt(e.get('dateTime')) is None]
 	missing_keys = [e.get('id') for e in payload
 			if not {'title', 'eventUrl', 'eventType', 'dateTime', 'endTime', 'status', 'description'} <= set(e)]
+	# a missing venue (None) is a legitimate "location TBA" in-person event
+	# upstream; only a present-but-incomplete venue dict is a shape break
 	missing_venue = [e.get('id') for e in payload
 			if _is_upcoming(e, now) and e.get('eventType') != 'ONLINE'
-			and not (isinstance(e.get('venue'), dict) and {'name', 'address', 'city'} <= set(e['venue']))]
+			and isinstance(e.get('venue'), dict)
+			and not {'name', 'address', 'city'} <= set(e['venue'])]
 	checks = [
-		check("all entries have numeric string ids", not bad_ids, f"{len(bad_ids)} bad: {_short(bad_ids)}"),
+		check("all entries have meetup event ids (numeric or base36 token)", not bad_ids,
+			f"{len(bad_ids)} bad: {_short(bad_ids)}"),
 		check("all entries have timezone-aware dateTime values", not bad_dates, f"{len(bad_dates)} bad: {_short(bad_dates)}"),
 		check("all entries carry the keys update_event_from_json reads", not missing_keys,
 			f"missing on: {_short(missing_keys)}"),
@@ -302,7 +309,7 @@ def stage_production_fetch(now, expected_ids, expected_known):
 		print(f"  {'FAIL' if kind == 'broken' else 'NOTE'}  {detail}")
 		return []
 
-	ids = sorted(e.sort for e in fetched)
+	ids = sorted(e.meetup_id or str(e.sort) for e in fetched)
 	if not expected_known:
 		print("  (skipping expected-set comparison: the list page checks above already failed)")
 	elif ids != expected_ids:
@@ -349,7 +356,7 @@ def stage_event_pages(now, expected_ids, list_payload):
 		# the list payload failed its shape checks; still validate the page
 		# scrape against any entry we have
 		for entry in list_payload:
-			fallback = _clean_id(entry.get('id'))
+			fallback = _event_id(entry.get('id'))
 			if fallback is not None:
 				sample_ids = [fallback]
 				break
